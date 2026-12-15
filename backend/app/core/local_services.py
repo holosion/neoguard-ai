@@ -20,7 +20,7 @@ from app.core.database import engine
 
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-FRONTEND_DIR = REPO_ROOT / "Frontend"
+FRONTEND_DIR = REPO_ROOT / "frontend" if (REPO_ROOT / "frontend").exists() else REPO_ROOT / "Frontend"
 VITE_ENTRY = FRONTEND_DIR / "node_modules" / "vite" / "bin" / "vite.js"
 LOCAL_DIR = REPO_ROOT / ".local"
 FRONTEND_URL = "http://127.0.0.1:5173/"
@@ -82,7 +82,8 @@ def _start_installed_postgres_service(host: str) -> str | None:
 
 
 def _start_bundled_postgres(host: str, port: int) -> bool:
-    pg_ctl = REPO_ROOT / ".local" / "postgres" / "pgsql" / "bin" / "pg_ctl.exe"
+    pg_ctl_name = "pg_ctl.exe" if sys.platform == "win32" else "pg_ctl"
+    pg_ctl = REPO_ROOT / ".local" / "postgres" / "pgsql" / "bin" / pg_ctl_name
     if not pg_ctl.exists() or host.lower() not in {"localhost", "127.0.0.1", "::1"}:
         return False
 
@@ -153,7 +154,7 @@ def _ensure_frontend() -> None:
         print("[local] Frontend is already running at http://127.0.0.1:5173")
         return
     if not VITE_ENTRY.exists():
-        raise RuntimeError("Frontend dependencies are missing. Run `npm ci` in the Frontend directory.")
+        raise RuntimeError(f"Frontend dependencies are missing. Run `npm ci` in the {FRONTEND_DIR.name} directory.")
     node = shutil.which("node")
     if not node:
         raise RuntimeError("Node.js is required to start the frontend. Install Node.js and try again.")

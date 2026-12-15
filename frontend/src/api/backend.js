@@ -224,6 +224,10 @@ export const backend = {
   devices: async () => ok((await deviceRows()).map(({ _health, ...d }) => d)),
   device: async (id) => {
     const row = (await deviceRows()).find((d) => d.id === Number(id));
+    if (!row) {
+      await get(`/devices/${id}`);
+      return ok(null);
+    }
     const h = row._health;
     const t = h?.latest_telemetry;
     const from = new Date(Date.now() - 24 * 60 * 60000).toISOString();

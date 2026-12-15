@@ -19,8 +19,9 @@ export function vitalStatus(metric, v, T) {
 
 const STEP = { hr: 3, spo2: 1, temp: 0.2 };
 export function trendArrow(readings, metric) {
-  if (readings.length < 10) return '→ Steady';
-  const diff = readings[readings.length - 1][metric] - readings[readings.length - 10][metric];
+  const valid = readings.filter((r) => Number.isFinite(r?.[metric]));
+  if (valid.length < 10) return '→ Steady';
+  const diff = valid[valid.length - 1][metric] - valid[valid.length - 10][metric];
   if (diff > STEP[metric]) return '↑ Rising';
   if (diff < -STEP[metric]) return '↓ Falling';
   return '→ Steady';

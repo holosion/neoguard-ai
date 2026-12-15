@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { latestMetricReading } from '../src/utils/readingDisplay.js';
-import { vitalStatus } from '../src/utils/vitals.js';
+import { trendArrow, vitalStatus } from '../src/utils/vitals.js';
 test('partial packets preserve each recent parameter without freezing it', () => {
   const now = Date.parse('2026-10-24T18:00:10Z');
   const pulse = { recorded_at: '2026-10-24T18:00:00Z', hr: 72, spo2: 98, temp: null, quality: 'poor' };
@@ -21,4 +21,12 @@ test('bench limit is strictly below 32 without changing clinical thresholds', ()
   assert.equal(vitalStatus('temp', 31.9, surface).ok, false);
   assert.equal(vitalStatus('temp', 32, surface).ok, true);
   assert.equal(vitalStatus('temp', 34, { temp: { low: 36.5, moderate_low: 36, severe_low: 32 } }).ok, false);
+});
+test('trendArrow ignores null partial packets instead of coercing null to zero', () => {
+  const rows = [
+    { hr: null },
+    ...Array.from({ length: 9 }, () => ({ hr: 140 })),
+  ];
+  assert.equal(trendArrow(rows, 'hr'), '→ Steady');
+  assert.equal(trendArrow([{ hr: 140 }, ...rows], 'hr'), '→ Steady');
 });
