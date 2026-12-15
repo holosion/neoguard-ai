@@ -9,6 +9,7 @@ import Skeleton from '../../components/ui/Skeleton';
 import VitalsCard from '../../components/vitals/VitalsCard';
 import StaleIndicator from '../../components/vitals/StaleIndicator';
 import TrendChart, { metricsFor } from '../../components/charts/TrendChart';
+import LiveVitalsGraphs from '../../components/charts/LiveVitalsGraphs';
 import RiskScorePanel from '../../components/risk/RiskScorePanel';
 import AlertTimeline from '../../components/alerts/AlertTimeline';
 import { downloadCsv } from '../../utils/csv';
@@ -72,6 +73,14 @@ export default function PatientDetailPage() {
       <div className="grid gap-4 sm:grid-cols-3">
         {thresholdReady ? ['hr', 'spo2', 'temp'].map((m) => <VitalsCard key={m} metric={m} readings={readings} stale={stale} bench={bench} thresholds={{ hr: { low: limits.hr_low, high: limits.hr_high }, spo2: { low: limits.spo2_low }, temp: { low: bench ? 32 : limits.temp_low, moderate_low: limits.temp_moderate_low, severe_low: limits.temp_severe_low, surface: bench } }} />) : <p className="col-span-3 py-4 text-center text-sm text-slate-500">Loading server threshold configuration…</p>}
       </div>
+
+      <LiveVitalsGraphs
+        readings={readings}
+        thresholds={limits}
+        bench={bench}
+        stale={stale}
+        patientCode={patient.patient_code}
+      />
 
       <div className="rounded-xl border border-slate-200 bg-white p-4">
         <div className="mb-3 flex flex-wrap items-center gap-2">

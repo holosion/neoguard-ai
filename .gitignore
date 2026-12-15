@@ -1,6 +1,7 @@
 .venv/
 .local/
 __pycache__/
+.pio/
 *.py[cod]
 .pytest_cache/
 ai/data/

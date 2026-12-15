@@ -1,6 +1,7 @@
 #pragma once
 #include "runtime_compat.h"
 #include <StreamString.h>
+#include <esp_wifi.h>
 
 // HTTPClient decodes chunked responses into this bounded sink. Cloud proxies
 // may omit Content-Length; a successful reply must still be consumed.
@@ -86,11 +87,27 @@ String backendRequest(const String &path, const String *body, int &code) {
   http.end(); return reply;
 }
 
+static void configureRadioForEastAfrica() {
+  // East Africa (ITU Region 1) routers such as Canalbox use 2.4 GHz channels 1..13.
+  wifi_country_t country = {"UG", 1, 13, 20, WIFI_COUNTRY_POLICY_MANUAL};
+  esp_wifi_set_country(&country);
+  WiFi.setTxPower(WIFI_POWER_15dBm);
+}
+
 static void startStationConnect(const String &prefSsid, const String &prefPass) {
+  String target = prefSsid.length() ? prefSsid : WiFi.SSID();
+  if (!target.length()) return;
+  // Stop any in-progress STA attempt first so ESP-IDF never rejects esp_wifi_set_config
+  // with "wifi:sta is connecting, cannot set config".
+  WiFi.setAutoReconnect(false);
+  WiFi.disconnect(false, false);
+  vTaskDelay(pdMS_TO_TICKS(150));
   WiFi.mode(WIFI_STA);
+  configureRadioForEastAfrica();
   WiFi.setSleep(false);
   WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
   WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
+  WiFi.setMinSecurity(WIFI_AUTH_OPEN);
   WiFi.setAutoReconnect(true);
   if (prefSsid.length()) {
     WiFi.begin(prefSsid.c_str(), prefPass.length() ? prefPass.c_str() : nullptr);
@@ -101,6 +118,18 @@ static void startStationConnect(const String &prefSsid, const String &prefPass) 
 
 void networkWorker(void *) {
   WiFi.persistent(true);
+  WiFi.onEvent([](WiFiEvent_t event, WiFiEventInfo_t info) {
+    if (event == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
+      static uint32_t lastLog = 0;
+      if (millis() - lastLog >= 4000) {
+        lastLog = millis();
+        Serial.printf("WIFI EVENT: disconnected reason=%u (201=NO_AP_FOUND, 202/15=WRONG_PASSWORD, 2/3=AUTH_LEAVE)\n",
+          (unsigned)info.wifi_sta_disconnected.reason);
+      }
+    }
+  });
+  WiFi.mode(WIFI_STA);
+  configureRadioForEastAfrica();
   WiFi.setSleep(false);
   WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
   WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
@@ -191,16 +220,25 @@ void networkWorker(void *) {
 
     if (flags & WIFI_SCAN_REQ) {
       xEventGroupClearBits(networkEvents, WIFI_SCAN_REQ);
-      Serial.println("WIFI SCAN: scanning 2.4 GHz networks...");
-      int n = WiFi.scanNetworks(false, false);
-      if (n <= 0) Serial.println("WIFI SCAN: 0 networks found (ensure 2.4 GHz Wi-Fi / hotspot is enabled).");
+      bool wasOnline = (WiFi.status() == WL_CONNECTED);
+      if (!wasOnline) {
+        WiFi.setAutoReconnect(false);
+        WiFi.disconnect(false, false);
+        vTaskDelay(pdMS_TO_TICKS(250));
+      }
+      configureRadioForEastAfrica();
+      Serial.println("WIFI SCAN: scanning 2.4 GHz channels 1-13...");
+      int n = WiFi.scanNetworks(false, true);
+      if (n <= 0) Serial.printf("WIFI SCAN: %d networks found (ensure 2.4 GHz Wi-Fi / hotspot is enabled).\n", n);
       for (int i = 0; i < n; ++i) {
         Serial.printf("WIFI SCAN [%d]: SSID='%s' RSSI=%lddBm ch=%ld auth=%s\n",
           i + 1, WiFi.SSID(i).c_str(), (long)WiFi.RSSI(i), (long)WiFi.channel(i),
           WiFi.encryptionType(i) == WIFI_AUTH_OPEN ? "OPEN" : "SECURED");
       }
       WiFi.scanDelete();
-      lastReconnectAttempt = 0;
+      if (!wasOnline) {
+        lastReconnectAttempt = millis() - 15000;
+      }
     }
 
     if (flags & WIFI_APPLY_REQ) {

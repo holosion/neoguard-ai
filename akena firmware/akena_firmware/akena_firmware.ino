@@ -597,7 +597,7 @@ void loop() {
   thresholdAlarm.observe(contact, hrValid, heartRate, spo2Valid, spo2, goodTemp, objectC, alarmLimits);
   sensorFault = !goodTemp || !pulseOK || (millis() - lastSample > 2000 && millis() - bootBeepStart > 2500);
   refreshClock();
-  if (ENABLE_SD_LOGGING && !sdOK && !finger && millis() - lastSDRetry >= 10000) {
+  if (ENABLE_SD_LOGGING && !sdOK && !finger && millis() - lastSDRetry >= 60000) {
     lastSDRetry = millis();
     sdOK = initSD();
     if (sdOK) beginOfflineSync();

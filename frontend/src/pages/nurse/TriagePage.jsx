@@ -2,9 +2,11 @@ import { useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { Area, AreaChart, CartesianGrid, Cell, Pie, PieChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 import { adminApi } from '../../api/admin';
+import { patientsApi } from '../../api/patients';
 import { usePatients } from '../../hooks/usePatients';
 import { useFetch } from '../../hooks/useFetch';
 import { useAlertStore } from '../../store/alertStore';
+import LiveVitalsGraphs from '../../components/charts/LiveVitalsGraphs';
 import RiskBadge from '../../components/ui/Badge';
 import Skeleton from '../../components/ui/Skeleton';
 import EmptyState from '../../components/ui/EmptyState';
@@ -50,6 +52,26 @@ export default function TriagePage() {
   const { data: devices, error: devicesError, refetch: refetchDevices } = useFetch(() => adminApi.getClinicalDevices(), { interval: POLL_INTERVAL_MS });
   const { alerts, error: alertsError, refresh: refreshAlerts, acknowledge } = useAlertStore();
   const [filter, setFilter] = useState(null);
+  const [selectedPatientId, setSelectedPatientId] = useState(null);
+
+  const activePatient = useMemo(() => {
+    if (!patients.length) return null;
+    const explicit = patients.find((p) => p.id === Number(selectedPatientId));
+    if (explicit) return explicit;
+    return [...patients].sort(
+      (a, b) => new Date(b.last_reading_at ?? 0) - new Date(a.last_reading_at ?? 0)
+    )[0];
+  }, [patients, selectedPatientId]);
+
+  const { data: liveReadings, refetch: refetchLiveReadings } = useFetch(
+    () => (activePatient ? patientsApi.getReadings(activePatient.id) : Promise.resolve({ data: [] })),
+    { deps: [activePatient?.id], interval: POLL_INTERVAL_MS }
+  );
+  const { data: thresholdRows } = useFetch(() => adminApi.getThresholds());
+  const thresholdLimits = useMemo(
+    () => Object.fromEntries((thresholdRows ?? []).map((row) => [row.parameter, row.value])),
+    [thresholdRows]
+  );
 
   const recentAlerts = useMemo(() => {
     const since = Date.now() - 24 * 60 * 60 * 1000;
@@ -74,7 +96,7 @@ export default function TriagePage() {
   const offlineDevices = (devices ?? []).filter((device) => device.status === 'active' &&
     (!device.last_seen_at || now - new Date(device.last_seen_at).getTime() > STALE_AFTER_MINUTES * 60 * 1000)).length;
   const totalAlerts = recentAlerts.length;
-  const refreshAll = () => { refetch(); refetchDevices(); refreshAlerts(); };
+  const refreshAll = () => { refetch(); refetchDevices(); refreshAlerts(); refetchLiveReadings(); };
 
   return (
     <DashboardFrame>
@@ -88,6 +110,42 @@ export default function TriagePage() {
       </div>
 
       {(error || devicesError || alertsError) && <div role="alert" className="mb-4 rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-sm text-amber-200">Could not refresh all ward data. Showing the last available readings where available.</div>}
+
+      {activePatient && (
+        <div className="mb-5">
+          <LiveVitalsGraphs
+            readings={liveReadings ?? []}
+            thresholds={thresholdLimits}
+            bench={activePatient.patient_code.startsWith('BENCH-')}
+            stale={activePatient.data_status === 'stale' || minutesSince(activePatient.last_reading_at) > STALE_AFTER_MINUTES}
+            patientCode={activePatient.patient_code}
+            headerControls={
+              <div className="flex flex-wrap items-center gap-2">
+                {patients.length > 1 && (
+                  <select
+                    aria-label="Select monitored patient for live graph"
+                    value={activePatient.id}
+                    onChange={(e) => setSelectedPatientId(Number(e.target.value))}
+                    className="min-h-[32px] rounded-lg border border-slate-700 bg-slate-900 px-2.5 text-xs font-medium text-slate-200"
+                  >
+                    {patients.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.patient_code} ({p.device_code})
+                      </option>
+                    ))}
+                  </select>
+                )}
+                <Link
+                  to={`/patients/${activePatient.id}`}
+                  className="inline-flex min-h-[32px] items-center rounded-lg border border-slate-700 bg-slate-900/80 px-3 text-xs font-semibold text-blue-300 hover:border-blue-400"
+                >
+                  Open patient →
+                </Link>
+              </div>
+            }
+          />
+        </div>
+      )}
 
       <div className="mb-5 grid gap-4 xl:grid-cols-[minmax(0,1.7fr)_minmax(300px,0.85fr)]">
         <DashboardPanel title="Alert activity · last 24 hours" subtitle="Stored alerts grouped into 3-hour windows. No projected or simulated values." className="min-h-[340px]">
