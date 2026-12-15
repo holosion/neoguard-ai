@@ -53,7 +53,16 @@ void queueOfflineReading();
 void beginOfflineSync();
 void serviceOfflineSync();
 void requestWifiSetup();
+void requestWifiScan();
+void requestWifiReconnect();
+void printNetworkConfigInfo();
+void applySerialWifiConfig(const char *payload);
+void applySerialDeviceConfig(const char *payload);
 void printSystemStatus();
+void setBuzzer(bool on);
+bool initSD();
+void diagnoseQuietSD();
+void verifyLatestLog();
 StableMeasurement measurement;
 RollingHeartAverage heartAverage;
 ThresholdAlarm thresholdAlarm;
@@ -88,7 +97,7 @@ size_t lastLoggedLength = 0;
 uint32_t manualBeepUntil = 0;
 volatile bool samplingPaused = false;
 uint32_t temperaturePacketErrors = 0;
-char serialCommand[64];
+char serialCommand[192];
 size_t commandLength = 0;
 bool commandOverflow = false;
 
@@ -118,6 +127,26 @@ void handleClockCommand(const char *command) {
   }
   if (strcmp(command, "WIFI SETUP") == 0) {
     requestWifiSetup();
+    return;
+  }
+  if (strcmp(command, "WIFI SCAN") == 0) {
+    requestWifiScan();
+    return;
+  }
+  if (strcmp(command, "WIFI RECONNECT") == 0) {
+    requestWifiReconnect();
+    return;
+  }
+  if (strcmp(command, "WIFI?") == 0 || strcmp(command, "DEVICE?") == 0) {
+    printNetworkConfigInfo();
+    return;
+  }
+  if (strncmp(command, "WIFI SET ", 9) == 0) {
+    applySerialWifiConfig(command + 9);
+    return;
+  }
+  if (strncmp(command, "DEVICE SET ", 11) == 0) {
+    applySerialDeviceConfig(command + 11);
     return;
   }
   if (strcmp(command, "TIME?") == 0) {
@@ -513,7 +542,7 @@ void setup() {
     timeval systemTime = { (time_t)(rtc.GetDateTime().TotalSeconds() + 946684800UL - 10800UL), 0 };
     settimeofday(&systemTime, nullptr);
   }
-  Serial.println("Commands: STATUS, WIFI SETUP, TIME?, TIME YYYY-MM-DD HH:MM:SS (Nairobi UTC+03:00).");
+  Serial.println("Commands: STATUS, WIFI?, WIFI SCAN, WIFI SET <ssid>|<pass>, WIFI SETUP, DEVICE?, TIME?, TIME YYYY-MM-DD HH:MM:SS.");
   Serial.println("Use sync_rtc.ps1 after upload to set current time accurately.");
   displayStartupStep("6. TEMP / CLOCK CHECKED");
   pulseOK = pulse.begin(Wire, I2C_SPEED_STANDARD);

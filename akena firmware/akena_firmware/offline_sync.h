@@ -2,7 +2,13 @@
 #include <ArduinoJson.h>
 #include <WiFi.h>
 #include <HTTPClient.h>
+#if __has_include(<NetworkClientSecure.h>)
 #include <NetworkClientSecure.h>
+#else
+#include <WiFiClientSecure.h>
+using NetworkClientSecure = WiFiClientSecure;
+using NetworkClient = WiFiClient;
+#endif
 #include <new>
 #include <time.h>
 #include <sys/time.h>
@@ -18,12 +24,14 @@ struct UploadJob {
   int code = 0;
   unsigned ramCount = 0;
 };
+constexpr unsigned RAM_QUEUE_CAP = 32;
 QueueHandle_t uploadRequests = nullptr, uploadResults = nullptr;
 String apiBase, deviceCode, deviceSecret, setupNetwork, setupPassword;
+String savedWifiSsid, savedWifiPass;
 EventGroupHandle_t networkEvents = nullptr;
 QueueHandle_t runtimeResults = nullptr;
 struct RuntimeContext { uint32_t session = 0, started = 0, serverTime = 0; AlarmLimits limits; bool fallback = false; bool denied = false; };
-String ramQueue[12];
+String ramQueue[RAM_QUEUE_CAP];
 unsigned ramHead = 0, ramSize = 0, droppedReadings = 0;
 bool cursorLoaded = false;
 uint32_t sessionStartedUnix = 0;
@@ -33,6 +41,7 @@ const char *syncState = "SYNC SETUP NEEDED";
 // Numeric worker diagnostics; never include Wi-Fi passwords or device secrets.
 volatile int lastRuntimeHTTP = 0, lastHeartbeatHTTP = 0, lastSyncHTTP = 0;
 volatile int lastTLSError = 0;
+volatile uint32_t totalAcceptedReadings = 0, totalRejectedReadings = 0;
 constexpr char QUEUE_PATH[] = "/pending.ndjson";
 constexpr char CURSOR_PATH[] = "/sync.cursor";
 
@@ -74,6 +83,8 @@ void beginOfflineSync() {
   Preferences settings; settings.begin("neoguard", true);
   apiBase = settings.getString("api", "https://neoguard-api-wwth.onrender.com/api/v1");
   deviceCode = settings.getString("code", ""); deviceSecret = settings.getString("secret", "");
+  savedWifiSsid = settings.getString("wifi_ssid", "");
+  savedWifiPass = settings.getString("wifi_pass", "");
   setupPassword = settings.getString("ap_pass", "");
   assignedSession = settings.getUInt("session", 0);
   sessionStartedUnix = settings.getUInt("started", 0);
@@ -108,19 +119,31 @@ void beginOfflineSync() {
     syncState = "NETWORK TASK ERROR"; return;
   }
   syncConfigured = true; syncState = "CONNECTING WIFI";
-  Serial.printf("PHONE SETUP: join %s, password %s, open 192.168.4.1\n", setupNetwork.c_str(), setupPassword.c_str());
+  Serial.printf("PHONE SETUP: join %s, password %s, open 192.168.4.1 (or use serial WIFI SCAN / WIFI SET)\n",
+    setupNetwork.c_str(), setupPassword.c_str());
 }
 
 void retainInRAM(const String &line) {
-  if (ramSize < 12) { ramQueue[(ramHead + ramSize) % 12] = line; ++ramSize; }
-  else { ++droppedReadings; Serial.printf("RAM QUEUE FULL: %u readings not retained; SD unavailable.\n", droppedReadings); }
+  if (ramSize < RAM_QUEUE_CAP) {
+    ramQueue[(ramHead + ramSize) % RAM_QUEUE_CAP] = line;
+    ++ramSize;
+  } else if (!uploadBusy) {
+    // Rotate out the oldest unacknowledged reading so fresh live vitals are never starved when SD is absent.
+    ramQueue[ramHead] = line;
+    ramHead = (ramHead + 1) % RAM_QUEUE_CAP;
+    ++droppedReadings;
+  } else {
+    ++droppedReadings;
+  }
 }
 
 void queueOfflineReading() {
   if (!syncConfigured || !assignedSession || !rtcOK) return;
   Measurement result = measurement.get(millis());
-  LiveVitals live=selectLiveVitals(millis(),lastSample,finger,hrValid,heartRate,spo2Valid,spo2,goodTemp,objectC,result);
-  uint32_t measuredUnix = rtc.GetDateTime().TotalSeconds() + 946684800UL - 10800UL;
+  LiveVitals live = selectLiveVitals(millis(), lastSample, finger, hrValid, heartRate, spo2Valid, spo2, goodTemp, objectC, result);
+  time_t sysNow = time(nullptr);
+  uint32_t rtcUnix = rtc.GetDateTime().TotalSeconds() + 946684800UL - 10800UL;
+  uint32_t measuredUnix = sysNow >= 1700000000 ? (uint32_t)sysNow : rtcUnix;
   if (measuredUnix < sessionStartedUnix) return;
   // Preserve all bench values in CSV. Only send API-compatible values; never clamp.
   int stableHR = lroundf(live.heart), stableO2 = lroundf(live.oxygen);
@@ -134,7 +157,14 @@ void queueOfflineReading() {
   char uuid[37], measured[32];
   snprintf(uuid, sizeof(uuid), "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
     id[0],id[1],id[2],id[3],id[4],id[5],id[6],id[7],id[8],id[9],id[10],id[11],id[12],id[13],id[14],id[15]);
-  snprintf(measured, sizeof(measured), "%s+03:00", timestamp); measured[10] = 'T';
+  if (sysNow >= 1700000000) {
+    time_t eat = sysNow + 10800;
+    tm localTm; gmtime_r(&eat, &localTm);
+    strftime(measured, sizeof(measured), "%Y-%m-%dT%H:%M:%S+03:00", &localTm);
+  } else {
+    snprintf(measured, sizeof(measured), "%s+03:00", timestamp);
+    measured[10] = 'T';
+  }
   item["event_id"] = uuid; item["session_id"] = assignedSession;
   item["measured_at"] = measured;
   if (sendHR) item["heart_rate_bpm"] = stableHR;
@@ -168,40 +198,63 @@ void serviceOfflineSync() {
   loadQueueCursor();
   applyRuntimeContext();
   if (wifiPortalActive()) syncState = "WIFI SETUP ACTIVE";
-  else if (WiFi.status() != WL_CONNECTED) syncState = "WIFI OFFLINE / SD";
+  else if (WiFi.status() != WL_CONNECTED) syncState = "WIFI OFFLINE / RETRY";
   else if (deviceCode.length() < 3 || !deviceSecret.length()) syncState = "DEVICE SETUP NEEDED";
   UploadJob *result = nullptr;
   if (xQueueReceive(uploadResults, &result, 0) == pdTRUE) {
     uploadBusy = false;
-    bool acknowledged = false;
+    bool processed = false;
+    unsigned accepted = 0, duplicates = 0, rejected = 0;
+    String rejectReason;
     if (result->code == 200) {
       JsonDocument reply, request;
       auto replyError = deserializeJson(reply, result->reply);
       auto requestError = deserializeJson(request, result->body);
       JsonArray sent = request["readings"].as<JsonArray>();
       JsonArray received = reply["readings"].as<JsonArray>();
-      acknowledged = !replyError && !requestError && reply["device_code"].as<String>() == deviceCode &&
+      processed = !replyError && !requestError && reply["device_code"].as<String>() == deviceCode &&
         sent.size() > 0 && sent.size() == received.size();
-      for (size_t i = 0; acknowledged && i < sent.size(); ++i) {
+      for (size_t i = 0; processed && i < sent.size(); ++i) {
         String status = received[i]["status"] | "";
-        acknowledged = sent[i]["event_id"].as<String>() == received[i]["event_id"].as<String>() &&
-          (status == "accepted" || status == "duplicate");
+        bool validItem = sent[i]["event_id"].as<String>() == received[i]["event_id"].as<String>() &&
+          (status == "accepted" || status == "duplicate" || status == "rejected");
+        if (!validItem) { processed = false; break; }
+        if (status == "accepted") ++accepted;
+        else if (status == "duplicate") ++duplicates;
+        else {
+          ++rejected;
+          if (!rejectReason.length()) rejectReason = received[i]["reason"] | "rejected";
+        }
       }
-      if (!acknowledged) Serial.println("SYNC: server did not acknowledge every event; batch retained. Check session/timestamps.");
+      if (!processed) Serial.println("SYNC: malformed server acknowledgement; batch retained for retry.");
     }
-    if (acknowledged && (result->ramCount || (sdOK && saveUploadCursor(result->endOffset)))) {
+    if (processed && (result->ramCount || (sdOK && saveUploadCursor(result->endOffset)))) {
+      totalAcceptedReadings += accepted;
+      totalRejectedReadings += rejected;
       if (result->ramCount) {
-        for (unsigned i = 0; i < result->ramCount; ++i) { ramQueue[ramHead] = ""; ramHead = (ramHead + 1) % 12; --ramSize; }
-      } else uploadCursor = result->endOffset; syncState = "SYNC UPLOADED";
-      Serial.println(result->ramCount ? "SYNC: RAM batch acknowledged." : "SYNC: batch acknowledged; progress saved on SD.");
+        for (unsigned i = 0; i < result->ramCount && ramSize > 0; ++i) {
+          ramQueue[ramHead] = "";
+          ramHead = (ramHead + 1) % RAM_QUEUE_CAP;
+          --ramSize;
+        }
+      } else uploadCursor = result->endOffset;
+      syncState = (accepted || duplicates) ? "SYNC UPLOADED" : "SYNC CHECK SESSION";
+      if (rejected) {
+        Serial.printf("SYNC: batch processed (accepted=%u duplicate=%u rejected=%u reason=%s).\n",
+          accepted, duplicates, rejected, rejectReason.c_str());
+        if (!accepted && !duplicates && networkEvents) xEventGroupSetBits(networkEvents, RUNTIME_REFRESH);
+      } else {
+        Serial.printf("SYNC: %s acknowledged (accepted=%u duplicate=%u).\n",
+          result->ramCount ? "RAM batch" : "SD batch", accepted, duplicates);
+      }
     } else {
       syncState = result->code == -100 ? "SYNC WAIT WIFI" : "SYNC RETRY";
       Serial.printf("SYNC: retained batch; HTTP/status=%d (check WiFi, TLS, device credential or session).\n", result->code);
     }
     delete result;
   }
-  if (uploadBusy || (queueDamaged && !ramSize) || millis() - lastUploadAttempt < 6000) return;
-  if (deviceCode.length() < 3 || !deviceSecret.length()) return;
+  if (uploadBusy || (queueDamaged && !ramSize) || millis() - lastUploadAttempt < 5500) return;
+  if (WiFi.status() != WL_CONNECTED || deviceCode.length() < 3 || !deviceSecret.length()) return;
   lastUploadAttempt = millis();
   if (!ramSize && !sdOK) return;
   File pending = sdOK ? SD.open(QUEUE_PATH, FILE_READ) : File();
@@ -209,15 +262,18 @@ void serviceOfflineSync() {
   if (!ramSize && uploadCursor >= pending.size()) { pending.close(); return; }
   if (!ramSize && !pending.seek(uploadCursor)) { pending.close(); syncState = "SYNC FILE CHECK"; return; }
   JsonDocument batch;
-  batch["device_code"] = deviceCode; batch["firmware_version"] = "akena-st7789-6";
+  batch["device_code"] = deviceCode; batch["firmware_version"] = "akena-st7789-7";
   JsonArray readings = batch["readings"].to<JsonArray>();
   // Replay up to 20 stored events per attempt while recording a new event every 5s.
-  unsigned ramBatch = ramSize;
+  unsigned ramBatch = ramSize > 20 ? 20 : ramSize;
   for (unsigned i = 0; i < ramBatch; ++i) {
     JsonDocument item;
-    if (deserializeJson(item, ramQueue[(ramHead + i) % 12]) || !readings.add(item.as<JsonObject>())) return;
+    if (deserializeJson(item, ramQueue[(ramHead + i) % RAM_QUEUE_CAP]) || !readings.add(item.as<JsonObject>())) {
+      if (pending) pending.close();
+      return;
+    }
   }
-  while (!ramBatch && pending.available() && readings.size() < 20) {
+  while (!ramBatch && pending && pending.available() && readings.size() < 20) {
     String line;
     bool complete = false;
     while (pending.available() && line.length() <= 1024) {
@@ -236,8 +292,17 @@ void serviceOfflineSync() {
     }
     collectPulse();
   }
-  uint32_t endOffset = pending.position(); pending.close();
+  uint32_t endOffset = pending ? pending.position() : 0;
+  if (pending) pending.close();
   if ((!ramBatch && queueDamaged) || !readings.size()) return;
+  time_t nowUtc = time(nullptr);
+  if (nowUtc >= 1700000000) {
+    tm utc; gmtime_r(&nowUtc, &utc);
+    char stamp[32]; strftime(stamp, sizeof(stamp), "%Y-%m-%dT%H:%M:%SZ", &utc);
+    batch["telemetry"]["reported_at"] = stamp;
+    batch["telemetry"]["wifi_rssi_dbm"] = WiFi.RSSI();
+    batch["telemetry"]["uptime_seconds"] = millis() / 1000;
+  }
   UploadJob *job = new (std::nothrow) UploadJob;
   if (!job) { syncState = "SYNC MEMORY ERROR"; return; }
   if (serializeJson(batch, job->body) != measureJson(batch)) {

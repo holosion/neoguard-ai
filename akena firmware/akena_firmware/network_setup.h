@@ -13,9 +13,17 @@ public:
   }
   size_t write(uint8_t data) override { return write(&data, 1); }
 };
-constexpr EventBits_t PORTAL_ACTIVE = 1, PORTAL_REQUEST = 2, SAFE_RESTART = 4;
+constexpr EventBits_t PORTAL_ACTIVE  = 1 << 0;
+constexpr EventBits_t PORTAL_REQUEST = 1 << 1;
+constexpr EventBits_t SAFE_RESTART   = 1 << 2;
+constexpr EventBits_t RUNTIME_REFRESH = 1 << 3;
+constexpr EventBits_t WIFI_SCAN_REQ  = 1 << 4;
+constexpr EventBits_t WIFI_APPLY_REQ = 1 << 5;
+
 bool wifiPortalActive() { return networkEvents && (xEventGroupGetBits(networkEvents) & PORTAL_ACTIVE); }
 void requestWifiSetup() { if (networkEvents) xEventGroupSetBits(networkEvents, PORTAL_REQUEST); }
+void requestWifiScan() { if (networkEvents) xEventGroupSetBits(networkEvents, WIFI_SCAN_REQ); }
+void requestWifiReconnect() { if (networkEvents) xEventGroupSetBits(networkEvents, WIFI_APPLY_REQ); }
 
 void ensureBackendDns() {
   // Some hotspot leases leave DNS unset. Preserve a supplied resolver, otherwise
@@ -29,7 +37,7 @@ void ensureBackendDns() {
 
 void diagnoseBackendTransport() {
   static uint32_t lastProbe = 0;
-  if (lastProbe && millis() - lastProbe < 60000) return;
+  if (lastProbe && millis() - lastProbe < 30000) return;
   lastProbe = millis();
   int end = apiBase.indexOf('/', 8);
   String host = apiBase.substring(8, end < 0 ? apiBase.length() : end);
@@ -40,7 +48,7 @@ void diagnoseBackendTransport() {
     host.c_str(), resolved, address.toString().c_str());
   if (resolved) {
     NetworkClient probe;
-    int connected = probe.connect(address, 443, 2000);
+    int connected = probe.connect(address, 443, 3000);
     int socketError = errno;
     probe.stop();
     Serial.printf("NETWORK TCP443=%d socket_errno=%d\n", connected, socketError);
@@ -48,8 +56,8 @@ void diagnoseBackendTransport() {
 }
 
 String backendRequest(const String &path, const String *body, int &code) {
-  NetworkClientSecure client; client.setCACert(ROOT_CA); client.setHandshakeTimeout(10);
-  HTTPClient http; http.setConnectTimeout(8000); http.setTimeout(12000);
+  NetworkClientSecure client; client.setCACert(ROOT_CA); client.setHandshakeTimeout(15);
+  HTTPClient http; http.setConnectTimeout(10000); http.setTimeout(15000);
   code = -100;
   if (WiFi.status() != WL_CONNECTED || time(nullptr) < 1700000000 || !deviceSecret.length()) return "";
   ensureBackendDns();
@@ -78,12 +86,30 @@ String backendRequest(const String &path, const String *body, int &code) {
   http.end(); return reply;
 }
 
+static void startStationConnect(const String &prefSsid, const String &prefPass) {
+  WiFi.mode(WIFI_STA);
+  WiFi.setSleep(false);
+  WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
+  WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
+  WiFi.setAutoReconnect(true);
+  if (prefSsid.length()) {
+    WiFi.begin(prefSsid.c_str(), prefPass.length() ? prefPass.c_str() : nullptr);
+  } else {
+    WiFi.begin();
+  }
+}
+
 void networkWorker(void *) {
+  WiFi.persistent(true);
+  WiFi.setSleep(false);
+  WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
+  WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
+
   WiFiManager manager;
   manager.setDebugOutput(false); // Library debug logging can expose configuration.
   manager.setConfigPortalBlocking(false);
-  manager.setConfigPortalTimeout(0);
-  manager.setConnectTimeout(12); manager.setSaveConnectTimeout(12);
+  manager.setConfigPortalTimeout(180);
+  manager.setConnectTimeout(20); manager.setSaveConnectTimeout(20);
   manager.setShowPassword(false); manager.setShowInfoErase(false); manager.setShowInfoUpdate(false);
   manager.setClass("invert");
   WiFiManagerParameter codeField("device_code", "Dashboard device code", deviceCode.c_str(), 30);
@@ -91,6 +117,13 @@ void networkWorker(void *) {
   WiFiManagerParameter apiField("api", "Backend API URL", apiBase.c_str(), 200);
   manager.addParameter(&codeField); manager.addParameter(&secretField); manager.addParameter(&apiField);
   bool configChanged = false;
+  manager.setSaveConfigCallback([&]() {
+    // Clear any serial override if Wi-Fi was updated through the phone portal.
+    Preferences config; config.begin("neoguard", false);
+    config.remove("wifi_ssid"); config.remove("wifi_pass");
+    config.end();
+    savedWifiSsid = ""; savedWifiPass = "";
+  });
   manager.setSaveParamsCallback([&]() {
     String code = codeField.getValue(), secret = secretField.getValue(), api = apiField.getValue();
     code.trim(); api.trim(); while (api.endsWith("/")) api.remove(api.length() - 1);
@@ -114,33 +147,117 @@ void networkWorker(void *) {
     config.end(); configChanged = true;
   });
   manager.setAPCallback([](WiFiManager *) { xEventGroupSetBits(networkEvents, PORTAL_ACTIVE); });
-  manager.autoConnect(setupNetwork.c_str(), setupPassword.c_str());
-  // Wi-Fi works independently of backend registration. Keep the dashboard
-  // available after reconnect; WIFI SETUP can open the device fields later.
-  WiFi.setAutoReconnect(true);
+
+  WiFi.mode(WIFI_STA);
+  String targetSsid = savedWifiSsid.length() ? savedWifiSsid : WiFi.SSID();
+  if (targetSsid.length()) {
+    Serial.printf("WIFI: connecting to saved network '%s'...\n", targetSsid.c_str());
+    startStationConnect(savedWifiSsid, savedWifiPass);
+    uint32_t waitStart = millis();
+    while (WiFi.status() != WL_CONNECTED && millis() - waitStart < 18000) {
+      vTaskDelay(pdMS_TO_TICKS(250));
+    }
+    if (WiFi.status() == WL_CONNECTED) {
+      Serial.printf("WIFI: connected SSID='%s' IP=%s RSSI=%ld gateway=%s dns=%s\n",
+        WiFi.SSID().c_str(), WiFi.localIP().toString().c_str(), (long)WiFi.RSSI(),
+        WiFi.gatewayIP().toString().c_str(), WiFi.dnsIP().toString().c_str());
+    } else {
+      Serial.printf("WIFI: '%s' not yet reachable (status=%d); retrying every 15s in background. Send WIFI SCAN, WIFI SET <ssid>|<pass>, or WIFI SETUP.\n",
+        targetSsid.c_str(), (int)WiFi.status());
+    }
+  } else {
+    Serial.println("WIFI: no saved SSID; opening phone setup portal for 180s (or send WIFI SET <ssid>|<pass>).");
+    manager.startConfigPortal(setupNetwork.c_str(), setupPassword.c_str());
+  }
+
   ensureBackendDns();
   configTime(0, 0, "pool.ntp.org", "time.google.com");
-  uint32_t lastRuntime = millis() - 15000, disconnectedSince = millis(), lastPost = millis();
+  uint32_t lastRuntime = millis() - 15000, lastReconnectAttempt = millis(), lastPost = 0;
+  bool wasConnected = (WiFi.status() == WL_CONNECTED);
   RuntimeContext cached; cached.limits = alarmLimits;
+
   for (;;) {
     manager.process();
     if (manager.getConfigPortalActive()) xEventGroupSetBits(networkEvents, PORTAL_ACTIVE);
     else xEventGroupClearBits(networkEvents, PORTAL_ACTIVE);
+
     if (configChanged && !manager.getConfigPortalActive() && WiFi.status() == WL_CONNECTED) {
       // The main loop owns SD files and restarts only after its current write closes.
       xEventGroupSetBits(networkEvents, SAFE_RESTART);
       vTaskDelay(pdMS_TO_TICKS(20)); continue;
     }
+
     EventBits_t flags = xEventGroupGetBits(networkEvents);
-    if (WiFi.status() == WL_CONNECTED) disconnectedSince = millis();
-    if ((flags & PORTAL_REQUEST) || (WiFi.status() != WL_CONNECTED && millis() - disconnectedSince > 30000)) {
-      xEventGroupClearBits(networkEvents, PORTAL_REQUEST);
-      if (!manager.getConfigPortalActive()) manager.startConfigPortal(setupNetwork.c_str(), setupPassword.c_str());
-      disconnectedSince = millis();
+
+    if (flags & WIFI_SCAN_REQ) {
+      xEventGroupClearBits(networkEvents, WIFI_SCAN_REQ);
+      Serial.println("WIFI SCAN: scanning 2.4 GHz networks...");
+      int n = WiFi.scanNetworks(false, false);
+      if (n <= 0) Serial.println("WIFI SCAN: 0 networks found (ensure 2.4 GHz Wi-Fi / hotspot is enabled).");
+      for (int i = 0; i < n; ++i) {
+        Serial.printf("WIFI SCAN [%d]: SSID='%s' RSSI=%lddBm ch=%ld auth=%s\n",
+          i + 1, WiFi.SSID(i).c_str(), (long)WiFi.RSSI(i), (long)WiFi.channel(i),
+          WiFi.encryptionType(i) == WIFI_AUTH_OPEN ? "OPEN" : "SECURED");
+      }
+      WiFi.scanDelete();
+      lastReconnectAttempt = 0;
     }
-    // Leave the portal responsive while someone is configuring it by phone.
-    bool canUseBackend = !(flags & PORTAL_ACTIVE) || WiFi.softAPgetStationNum() == 0;
-    if (canUseBackend && WiFi.status() == WL_CONNECTED && deviceCode.length() >= 3 && deviceSecret.length() && millis() - lastRuntime >= 10000) {
+
+    if (flags & WIFI_APPLY_REQ) {
+      xEventGroupClearBits(networkEvents, WIFI_APPLY_REQ);
+      if (manager.getConfigPortalActive()) {
+        manager.stopConfigPortal();
+        xEventGroupClearBits(networkEvents, PORTAL_ACTIVE);
+      }
+      Preferences config; config.begin("neoguard", true);
+      savedWifiSsid = config.getString("wifi_ssid", "");
+      savedWifiPass = config.getString("wifi_pass", "");
+      config.end();
+      String ssidToUse = savedWifiSsid.length() ? savedWifiSsid : WiFi.SSID();
+      Serial.printf("WIFI: applying connection to '%s'...\n", ssidToUse.c_str());
+      WiFi.disconnect(false, false);
+      vTaskDelay(pdMS_TO_TICKS(150));
+      startStationConnect(savedWifiSsid, savedWifiPass);
+      lastReconnectAttempt = millis();
+    }
+
+    if (flags & PORTAL_REQUEST) {
+      xEventGroupClearBits(networkEvents, PORTAL_REQUEST);
+      if (!manager.getConfigPortalActive()) {
+        Serial.printf("WIFI SETUP: portal '%s' active for 180s at http://192.168.4.1\n", setupNetwork.c_str());
+        manager.startConfigPortal(setupNetwork.c_str(), setupPassword.c_str());
+      }
+    }
+
+    bool connectedNow = (WiFi.status() == WL_CONNECTED);
+    if (connectedNow && !wasConnected) {
+      ensureBackendDns();
+      configTime(0, 0, "pool.ntp.org", "time.google.com");
+      Serial.printf("WIFI: connected SSID='%s' IP=%s RSSI=%ld gateway=%s dns=%s\n",
+        WiFi.SSID().c_str(), WiFi.localIP().toString().c_str(), (long)WiFi.RSSI(),
+        WiFi.gatewayIP().toString().c_str(), WiFi.dnsIP().toString().c_str());
+      lastRuntime = millis() - 15000; // Immediately refresh backend runtime context on connect!
+    } else if (!connectedNow && wasConnected) {
+      Serial.printf("WIFI: connection lost (status=%d); will auto-reconnect.\n", (int)WiFi.status());
+      lastReconnectAttempt = millis() - 12000;
+    }
+    wasConnected = connectedNow;
+
+    if (!connectedNow && !manager.getConfigPortalActive() && millis() - lastReconnectAttempt >= 15000) {
+      lastReconnectAttempt = millis();
+      String ssidToUse = savedWifiSsid.length() ? savedWifiSsid : WiFi.SSID();
+      if (ssidToUse.length()) {
+        startStationConnect(savedWifiSsid, savedWifiPass);
+      }
+    }
+
+    // Leave the portal responsive while someone is actively connected to the softAP.
+    bool canUseBackend = !(manager.getConfigPortalActive() && WiFi.softAPgetStationNum() > 0);
+    bool forceRuntime = (flags & RUNTIME_REFRESH) != 0;
+    if (forceRuntime) xEventGroupClearBits(networkEvents, RUNTIME_REFRESH);
+
+    if (canUseBackend && connectedNow && deviceCode.length() >= 3 && deviceSecret.length() &&
+        (forceRuntime || millis() - lastRuntime >= 15000)) {
       lastRuntime = millis(); int code;
       String body = backendRequest("/devices/runtime", nullptr, code);
       bool fallback = useLegacyContext(code);
@@ -172,12 +289,12 @@ void networkWorker(void *) {
           }
         }
       }
-      // Report connectivity while the sensor is warming up, without inventing readings.
-      if (millis() - lastPost >= 15000 && uxQueueMessagesWaiting(uploadRequests) == 0) {
+      // Only send an empty heartbeat when no readings are queued, so heartbeats never starve reading uploads.
+      if ((!lastPost || millis() - lastPost >= 25000) && uxQueueMessagesWaiting(uploadRequests) == 0 && ramSize == 0) {
         time_t now = time(nullptr); tm utc; gmtime_r(&now, &utc);
         char stamp[32]; strftime(stamp, sizeof(stamp), "%Y-%m-%dT%H:%M:%SZ", &utc);
         JsonDocument heartbeat;
-        heartbeat["device_code"] = deviceCode; heartbeat["firmware_version"] = "akena-st7789-6";
+        heartbeat["device_code"] = deviceCode; heartbeat["firmware_version"] = "akena-st7789-7";
         heartbeat["readings"].to<JsonArray>();
         heartbeat["telemetry"]["reported_at"] = stamp;
         heartbeat["telemetry"]["wifi_rssi_dbm"] = WiFi.RSSI();
@@ -187,11 +304,24 @@ void networkWorker(void *) {
         lastHeartbeatHTTP = heartbeatCode; lastPost = millis();
       }
     }
+
     UploadJob *job = nullptr;
     if (xQueueReceive(uploadRequests, &job, pdMS_TO_TICKS(20)) == pdTRUE) {
       job->code = -100;
-      if (canUseBackend && millis() - lastPost >= 6000) {
-        job->reply = backendRequest("/devices/sync", &job->body, job->code); lastPost = millis();
+      if (canUseBackend && WiFi.status() == WL_CONNECTED) {
+        uint32_t sinceLast = lastPost ? (millis() - lastPost) : 6000;
+        if (sinceLast < 5500) vTaskDelay(pdMS_TO_TICKS(5500 - sinceLast));
+        if (WiFi.status() == WL_CONNECTED) {
+          job->reply = backendRequest("/devices/sync", &job->body, job->code);
+          lastPost = millis();
+          if (job->code == 429) {
+            vTaskDelay(pdMS_TO_TICKS(5500));
+            if (WiFi.status() == WL_CONNECTED) {
+              job->reply = backendRequest("/devices/sync", &job->body, job->code);
+              lastPost = millis();
+            }
+          }
+        }
       }
       lastSyncHTTP = job->code;
       xQueueSend(uploadResults, &job, portMAX_DELAY);
@@ -209,6 +339,18 @@ void applyRuntimeContext() {
     }
     assignedSession = 0; syncState = "DEVICE AUTH ERROR"; return;
   }
+  if (current.serverTime > 1700000000) {
+    time_t sysNow = time(nullptr);
+    if (labs((long)(sysNow - (time_t)current.serverTime)) > 5) {
+      timeval tv = { (time_t)current.serverTime, 0 };
+      settimeofday(&tv, nullptr);
+    }
+    if (!rtcOK || labs((long)(rtc.GetDateTime().TotalSeconds() + 946684800UL - 10800UL - current.serverTime)) > 5) {
+      rtc.SetIsWriteProtected(false); rtc.SetDateTime(RtcDateTime(current.serverTime + 10800UL - 946684800UL));
+      rtc.SetIsRunning(true); refreshClock();
+      Serial.println(current.fallback ? "RTC: synchronized to network time (Nairobi)." : "RTC: synchronized to authenticated backend time (Nairobi).");
+    }
+  }
   bool changed = assignedSession != current.session;
   bool limitsChanged = alarmLimits.hrLow != current.limits.hrLow || alarmLimits.hrHigh != current.limits.hrHigh ||
     alarmLimits.tempLow != current.limits.tempLow || alarmLimits.spo2Low != current.limits.spo2Low;
@@ -221,11 +363,6 @@ void applyRuntimeContext() {
     config.putUInt("session", assignedSession); config.putUInt("started", sessionStartedUnix);
     config.putFloat("hr_low", alarmLimits.hrLow); config.putFloat("hr_high", alarmLimits.hrHigh);
     config.putFloat("temp_low", alarmLimits.tempLow); config.putFloat("spo2_low", alarmLimits.spo2Low); config.end();
-  }
-  if (current.serverTime > 1700000000 && (!rtcOK || labs((long)(rtc.GetDateTime().TotalSeconds() + 946684800UL - 10800UL - current.serverTime)) > 5)) {
-    rtc.SetIsWriteProtected(false); rtc.SetDateTime(RtcDateTime(current.serverTime + 10800UL - 946684800UL));
-    rtc.SetIsRunning(true); refreshClock();
-    Serial.println(current.fallback ? "RTC: synchronized to network time (Nairobi)." : "RTC: synchronized to authenticated backend time (Nairobi).");
   }
   syncState = !assignedSession ? "NO ACTIVE SESSION" : current.fallback ? "LOCAL LIMITS / ONLINE" : "SESSION CONNECTED";
 }
