@@ -8,7 +8,7 @@ export default function AttentionPanel() {
   const { data } = useFetch(() => patientsApi.getAttention(), { interval: POLL_INTERVAL_MS });
   if (!data?.length) return null;
   return (
-    <section aria-label="Needs attention" className="mb-4 rounded-xl border border-amber-400 bg-amber-50 p-4 text-sm text-amber-900">
+    <section aria-label="Needs attention" className="notice notice-warn mb-4">
       <div className="mb-1 font-semibold">Needs attention</div>
       <ul className="space-y-1">
         {data.map((a) => (

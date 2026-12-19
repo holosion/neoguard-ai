@@ -34,22 +34,22 @@ export default function Layout({ role }) {
 
   return (
     <div className="flex min-h-screen">
-      {open && <div className="fixed inset-0 z-10 bg-black/40 md:hidden" onClick={() => setOpen(false)} aria-hidden="true" />}
+      {open && <div className="fixed inset-0 z-10 bg-[#162621]/25 backdrop-blur-sm md:hidden" onClick={() => setOpen(false)} aria-hidden="true" />}
       <Sidebar role={dashboardPreview ? role : actualRole ?? role} open={open} onClose={() => setOpen(false)} />
       <div className="min-w-0 flex-1">
-        <header className="flex items-center gap-3 border-b border-slate-200 bg-white px-4 py-3 md:hidden">
-          <button onClick={() => setOpen(true)} aria-label="Open menu" className="rounded-lg border border-slate-300 p-2">
+        <header className="app-sidebar sticky top-0 z-[5] flex items-center gap-3 border-b border-r-0 px-4 py-3 md:hidden">
+          <button onClick={() => setOpen(true)} aria-label="Open menu" className="glass-button min-h-[40px] px-2.5">
             <Menu size={20} />
           </button>
-          <span className="font-bold text-brand">Neonatal Monitor</span>
+          <span className="font-bold tracking-[0.04em] text-ink">NEOGUARD</span>
         </header>
         {minsLeft !== null && minsLeft > 0 && minsLeft <= 5 && (
-          <div role="status" className="border-b border-amber-400 bg-amber-50 px-4 py-2 text-sm text-amber-900 md:px-7">
+          <div role="status" className="notice notice-warn m-4 mb-0 md:mx-10 md:mt-6">
             Your sign-in ends in {minsLeft} min. Sign out and sign in again soon to avoid being interrupted.
           </div>
         )}
-        <main className="p-4 md:p-7">
-          {dashboardPreview && <div role="status" className="mb-4 rounded-lg border border-amber-400 bg-amber-50 p-3 text-sm text-amber-900">Dashboard preview — no live data is loaded. Changes are disabled.</div>}
+        <main className="app-main mx-auto w-full max-w-[1760px] px-4 py-5 md:px-10 md:py-9">
+          {dashboardPreview && <div role="status" className="notice notice-warn mb-5">Dashboard preview — no live data is loaded. Changes are disabled.</div>}
           <Outlet />
         </main>
       </div>

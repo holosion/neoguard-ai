@@ -14,10 +14,10 @@ export default function Modal({ title, onClose, children }) {
     };
   }, [onClose]);
   return (
-    <div className="fixed inset-0 z-30 flex items-center justify-center bg-black/40 p-4" onClick={onClose}>
+    <div className="fixed inset-0 z-30 flex items-center justify-center bg-[#162621]/30 p-4 backdrop-blur-sm" onClick={onClose}>
       <div ref={ref} tabIndex={-1} role="dialog" aria-modal="true" aria-labelledby="modal-title"
-        onClick={(e) => e.stopPropagation()} className="w-full max-w-md rounded-xl bg-white p-6">
-        <h2 id="modal-title" className="mb-4 text-lg font-bold">{title}</h2>
+        onClick={(e) => e.stopPropagation()} className="glass-modal w-full max-w-md p-6">
+        <h2 id="modal-title" className="mb-4 text-lg font-semibold text-ink">{title}</h2>
         {children}
       </div>
     </div>

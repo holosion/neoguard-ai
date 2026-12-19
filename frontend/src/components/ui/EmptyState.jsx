@@ -1,9 +1,9 @@
 export default function EmptyState({ message, action }) {
   return (
     <div className="py-12 text-center">
-      <p className="text-slate-500">{message}</p>
+      <p className="text-sm text-muted">{message}</p>
       {action && (
-        <button onClick={action.onClick} className="mt-4 rounded-lg bg-brand px-4 py-2 font-semibold text-white">
+        <button onClick={action.onClick} className="btn-primary mt-4">
           {action.label}
         </button>
       )}

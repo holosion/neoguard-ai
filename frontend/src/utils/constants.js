@@ -1,9 +1,9 @@
 export const RISK_CATEGORIES = {
-  critical: { label: 'Critical', bg: 'bg-red-100', text: 'text-red-800', rank: 0 },
-  high: { label: 'High', bg: 'bg-orange-100', text: 'text-orange-800', rank: 1 },
-  medium: { label: 'Medium', bg: 'bg-yellow-100', text: 'text-yellow-800', rank: 2 },
-  low: { label: 'Low', bg: 'bg-green-100', text: 'text-green-800', rank: 3 },
-  no_data: { label: 'No data', bg: 'bg-slate-100', text: 'text-slate-600', rank: 4 },
+  critical: { label: 'Critical', bg: 'pill-critical', text: '', rank: 0 },
+  high: { label: 'High', bg: 'pill-high', text: '', rank: 1 },
+  medium: { label: 'Medium', bg: 'pill-medium', text: '', rank: 2 },
+  low: { label: 'Low', bg: 'pill-low', text: '', rank: 3 },
+  no_data: { label: 'No data', bg: 'pill-neutral', text: '', rank: 4 },
 };
 
 export const DEVICE_STATUS = {
