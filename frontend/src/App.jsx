@@ -3,6 +3,7 @@ import { useEffect, useState } from 'react';
 import { useAuthStore } from './store/authStore';
 import { dashboardPreview } from './utils/preview';
 import Layout from './components/layout/Layout';
+import LandingPage from './pages/LandingPage';
 import LoginPage from './pages/auth/LoginPage';
 import ChangePasswordPage from './pages/auth/ChangePasswordPage';
 import TriagePage from './pages/nurse/TriagePage';
@@ -48,20 +49,38 @@ function Guard({ roles, children }) {
 }
 
 export default function App() {
+  const isAuthenticated = useAuthStore((s) => s.isAuthenticated);
+  const showPublicLanding = !dashboardPreview && !isAuthenticated;
+
   return (
     <Routes>
+      <Route path="/landing" element={<LandingPage />} />
       <Route path="/login" element={dashboardPreview ? <Navigate to="/" replace /> : <LoginPage />} />
       <Route path="/register" element={<RegisterPage />} />
       <Route path="/change-password" element={<ChangePasswordPage />} />
 
-      <Route element={<Guard roles={['nurse', 'clinician', 'admin']}><Layout role="nurse" /></Guard>}>
-        <Route index element={<TriagePage />} />
-        <Route path="patients" element={<PatientsPage />} />
-        <Route path="patients/:id" element={<Guard roles={['nurse', 'clinician']}><PatientDetailPage /></Guard>} />
-        <Route path="alerts" element={<AlertsPage />} />
-        <Route path="devices" element={<NurseDevicesPage />} />
-        <Route path="profile" element={<ProfilePage />} />
-      </Route>
+      {showPublicLanding ? (
+        <Route path="/" element={<LandingPage />} />
+      ) : (
+        <Route element={<Guard roles={['nurse', 'clinician', 'admin']}><Layout role="nurse" /></Guard>}>
+          <Route index element={<TriagePage />} />
+          <Route path="patients" element={<PatientsPage />} />
+          <Route path="patients/:id" element={<Guard roles={['nurse', 'clinician']}><PatientDetailPage /></Guard>} />
+          <Route path="alerts" element={<AlertsPage />} />
+          <Route path="devices" element={<NurseDevicesPage />} />
+          <Route path="profile" element={<ProfilePage />} />
+        </Route>
+      )}
+
+      {showPublicLanding && (
+        <Route element={<Guard roles={['nurse', 'clinician', 'admin']}><Layout role="nurse" /></Guard>}>
+          <Route path="patients" element={<PatientsPage />} />
+          <Route path="patients/:id" element={<Guard roles={['nurse', 'clinician']}><PatientDetailPage /></Guard>} />
+          <Route path="alerts" element={<AlertsPage />} />
+          <Route path="devices" element={<NurseDevicesPage />} />
+          <Route path="profile" element={<ProfilePage />} />
+        </Route>
+      )}
 
       <Route path="/admin" element={<Guard roles={['admin']}><Layout role="admin" /></Guard>}>
         <Route index element={<OverviewPage />} />
