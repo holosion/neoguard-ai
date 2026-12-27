@@ -43,6 +43,16 @@ constexpr uint32_t FINGER_OFF_THRESHOLD = 40000;
 const float TEMP_OFFSET = 1.5f;
 constexpr unsigned TEMP_AVERAGE_SAMPLES = 10;
 constexpr uint32_t TEMP_SAMPLE_DELAY_MS = 50;
+// 3-state RGB LED & buzzer alert thresholds (No Contact = BLUE, Normal = GREEN, Abnormal = RED + Buzzer)
+constexpr float TEMP_MIN_HUMAN = 30.0f;
+constexpr float TEMP_MAX_HUMAN = 43.0f;
+constexpr float TEMP_AMBIENT_MARGIN_C = 1.5f;  // Distinguishes human skin from room ambient temperature.
+constexpr float TEMP_LOW_ALERT = 35.0f;        // <= 35.0 C: hypothermia / too low
+constexpr float TEMP_HIGH_ALERT = 38.0f;       // >= 38.0 C: fever / too high
+constexpr int HR_LOW_ALERT = 60;               // < 60 BPM: bradycardia / too low
+constexpr int HR_HIGH_ALERT = 100;             // > 100 BPM: tachycardia / too high
+constexpr uint32_t BUZZER_ALERT_ON_MS = 200;
+constexpr uint32_t BUZZER_ALERT_OFF_MS = 300;
 constexpr char LOG_PATH[] = "/neoguard_v2.csv";
 constexpr char LOG_HEADER[] = "boot_id,row,uptime_ms,rtc_local,rtc_valid,object_c,ambient_c,temperature_valid,hr_bpm,hr_valid,spo2_pct,spo2_valid,contact,ir,red,max_detected,raw_hr,raw_spo2,raw_object_c,measurement_ready,contact_seconds,alarm_flags\n";
 
@@ -69,6 +79,8 @@ void setBuzzer(bool on);
 bool initSD();
 void diagnoseQuietSD();
 void verifyLatestLog();
+MonitorIndicator evaluateAlertState(bool *tempContactOut = nullptr, bool *oxContactOut = nullptr,
+                                    bool *tempAbnormalOut = nullptr, bool *hrAbnormalOut = nullptr);
 StableMeasurement measurement;
 RollingHeartAverage heartAverage;
 ThresholdAlarm thresholdAlarm;
@@ -361,7 +373,7 @@ void printSystemStatus() {
     live.heartAvailable,live.heart,live.oxygenAvailable,live.oxygen,live.qualified,alarmLimits.tempLow);
   HeartAverage average=heartAverage.get(millis());
   LiveVitals displayed=displayHeartAverage(live,average);
-  MonitorIndicator indicator=selectMonitorIndicator(displayed,average.ready,sensorFault,activeAlarmFlags(),alarmLimits);
+  MonitorIndicator indicator = evaluateAlertState();
   Serial.printf("AVERAGE HR_available=%d HR=%.1f samples=%u span_ms=%lu window_ms=10000 refresh_ms=3000 LED=%s\n",
     live.heartAvailable && average.ready,average.value,average.samples,(unsigned long)average.spanMs,
     indicator==MonitorIndicator::Green ? "GREEN" : indicator==MonitorIndicator::Red ? "RED" : "BLUE");
@@ -430,7 +442,8 @@ void drawDisplay() {
   LiveVitals rawLive=selectLiveVitals(millis(),lastSample,finger,hrValid,heartRate,spo2Valid,spo2,goodTemp,objectC,result);
   HeartAverage average=heartAverage.get(millis());
   LiveVitals live=displayHeartAverage(rawLive,average);
-  MonitorIndicator indicator=selectMonitorIndicator(live,average.ready,sensorFault,activeAlarmFlags(),alarmLimits);
+  bool tempContact = false, oxContact = false, tempAbnormal = false, hrAbnormal = false;
+  MonitorIndicator indicator = evaluateAlertState(&tempContact, &oxContact, &tempAbnormal, &hrAbnormal);
   const unsigned alarms=activeAlarmFlags();
   char text[48];
   // Clear just one value band per loop: no recurring full-screen redraws.
@@ -463,13 +476,13 @@ void drawDisplay() {
       tftText(12,198,text,1,UI_MUTED); break;
     case 5: {
       screen.fillRect(10,216,220,20,UI_PANEL);
-      const char *status=alarms&1 ? "ALARM: HR LOW" : alarms&2 ? "ALARM: HR HIGH" :
-        alarms&4 ? "ALARM: SURFACE BELOW 32C" : alarms&8 ? "ALARM: SPO2 LOW" :
-        sensorFault ? "CHECK SENSOR CONNECTIONS" : !finger ? "PLACE FINGER" :
-        !average.ready ? "AVERAGING HR: HOLD STILL" :
-        indicator==MonitorIndicator::Green ? (result.ready ? "VALUES IN RANGE" : "IN RANGE / ESTIMATE") :
-        !live.heartAvailable || !live.oxygenAvailable || !live.temperatureAvailable ? "CHECK SIGNAL" : "CHECK LIMITS";
-      tftText(15,222,status,1,indicator==MonitorIndicator::Red ? UI_RED : indicator==MonitorIndicator::Green ? UI_GREEN : UI_GOLD); break;
+      const char *status =
+        tempAbnormal ? (objectC <= TEMP_LOW_ALERT ? "ALERT: TEMP LOW (<=35C)" : "ALERT: FEVER (>=38C)") :
+        hrAbnormal ? (heartRate < HR_LOW_ALERT ? "ALERT: HR LOW (<60)" : "ALERT: HR HIGH (>100)") :
+        indicator == MonitorIndicator::Green ? "NORMAL / IN RANGE" :
+        sensorFault ? "CHECK SENSOR CONNECTIONS" :
+        finger ? "MEASURING PULSE..." : "STANDBY / NO CONTACT";
+      tftText(15,222,status,1,indicator==MonitorIndicator::Red ? UI_RED : indicator==MonitorIndicator::Green ? UI_GREEN : UI_CYAN); break;
     }
     case 6:
       screen.fillRect(10,246,220,16,UI_BG);
@@ -571,18 +584,35 @@ void setup() {
   bootBeepStart = millis();
 }
 
+MonitorIndicator evaluateAlertState(bool *tempContactOut, bool *oxContactOut,
+                                      bool *tempAbnormalOut, bool *hrAbnormalOut) {
+  const bool oxContact = finger && hrValid && (millis() - lastSample <= 2000) && heartRate > 0;
+  const bool tempContact = goodTemp &&
+    objectC >= TEMP_MIN_HUMAN && objectC <= TEMP_MAX_HUMAN &&
+    rawSkinC >= (ambientC + TEMP_AMBIENT_MARGIN_C);
+  const bool tempAbnormal = tempContact && (objectC <= TEMP_LOW_ALERT || objectC >= TEMP_HIGH_ALERT);
+  const bool hrAbnormal = oxContact && (heartRate < HR_LOW_ALERT || heartRate > HR_HIGH_ALERT);
+  if (tempContactOut) *tempContactOut = tempContact;
+  if (oxContactOut) *oxContactOut = oxContact;
+  if (tempAbnormalOut) *tempAbnormalOut = tempAbnormal;
+  if (hrAbnormalOut) *hrAbnormalOut = hrAbnormal;
+  if (!oxContact && !tempContact) return MonitorIndicator::Blue;
+  if (tempAbnormal || hrAbnormal) return MonitorIndicator::Red;
+  return MonitorIndicator::Green;
+}
+
 void updateOutputs() {
   bool sound = bootBeeping && millis() - bootBeepStart < 150;
   if (millis() - bootBeepStart >= 150) bootBeeping = false;
   if (manualBeepUntil && (int32_t)(millis()-manualBeepUntil)>=0) manualBeepUntil=0;
   sound = sound || manualBeepUntil;
-  sound = sound || (activeAlarmFlags() && millis() % 500 < 250) || (sensorFault && millis() % 2000 < 250);
+  MonitorIndicator light = evaluateAlertState();
+  if (light == MonitorIndicator::Red) {
+    const uint32_t cycle = BUZZER_ALERT_ON_MS + BUZZER_ALERT_OFF_MS;
+    sound = sound || ((millis() % cycle) < BUZZER_ALERT_ON_MS);
+  }
   setBuzzer(sound);
-  LiveVitals live=selectLiveVitals(millis(),lastSample,finger,hrValid,heartRate,spo2Valid,spo2,goodTemp,objectC,measurement.get(millis()));
-  HeartAverage average=heartAverage.get(millis());
-  live=displayHeartAverage(live,average);
-  MonitorIndicator light=selectMonitorIndicator(live,average.ready,sensorFault,activeAlarmFlags(),alarmLimits);
-  setRGB(light==MonitorIndicator::Red,light==MonitorIndicator::Green,light==MonitorIndicator::Blue);
+  setRGB(light == MonitorIndicator::Red, light == MonitorIndicator::Green, light == MonitorIndicator::Blue);
 }
 
 void loop() {
