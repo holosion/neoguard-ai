@@ -1,5 +1,6 @@
 #pragma once
 #include <freertos/semphr.h>
+#include "heart_rate_filter.h"
 struct PulseSnapshot {
   uint32_t ir = 0, red = 0, sampled = 0, generation = 0, estimated = 0;
   uint32_t total = 0, resets = 0;
@@ -15,8 +16,18 @@ void pulseSampler(void *) {
   uint32_t ir[100]{}, red[100]{};
   unsigned count = 0, added = 0, touching = 0, removed = 0;
   uint32_t serviced = millis();
+  int32_t lastGoodO2 = 0;
+  uint32_t lastGoodO2At = 0;
+  HeartRateBeatFilter beatFilter;
   PulseSnapshot state;
-  auto reset = [&]() { count = added = 0; state.hrValid = state.oxygenValid = 0; state.estimated = 0; };
+  auto reset = [&]() {
+    count = added = 0;
+    state.hr = 0; state.hrValid = 0;
+    state.oxygen = 0; state.oxygenValid = 0;
+    state.estimated = 0;
+    lastGoodO2 = 0; lastGoodO2At = 0;
+    beatFilter.reset();
+  };
   for (;;) {
     if (samplingPaused) {vTaskDelay(pdMS_TO_TICKS(10)); continue;}
     if (xSemaphoreTake(sensorBusMutex, pdMS_TO_TICKS(5)) == pdTRUE) {
@@ -39,6 +50,19 @@ void pulseSampler(void *) {
           if (removed >= 4) { state.contact = false; touching = 0; ++state.generation; }
         }
         if (!state.contact || saturated || state.ir < FINGER_OFF_THRESHOLD) { reset(); continue; }
+
+        // Beat-to-beat HR detection with 330 ms refractory period (dicrotic-notch rejection),
+        // 40-180 BPM range & 25% jump filter, and 7-beat rolling median.
+        beatFilter.observeSample(state.sampled, state.ir);
+        if (beatFilter.ready(state.sampled)) {
+          state.hr = lroundf(beatFilter.medianBpm());
+          state.hrValid = 1;
+          state.estimated = state.sampled;
+        } else {
+          state.hr = 0;
+          state.hrValid = 0;
+        }
+
         if (count < 100) {
           ir[count] = state.ir; red[count++] = state.red;
           if (count == 100) added = 25;
@@ -47,10 +71,23 @@ void pulseSampler(void *) {
           ir[99] = state.ir; red[99] = state.red; ++added;
         }
         if (count == 100 && added >= 25) {
-          maxim_heart_rate_and_oxygen_saturation(ir, 100, red, &state.oxygen, &state.oxygenValid, &state.hr, &state.hrValid);
-          state.hrValid = state.hrValid && state.hr > 0 && state.hr <= 250;
-          state.oxygenValid = state.oxygenValid && state.oxygen > 0 && state.oxygen <= 100;
-          state.estimated = millis();
+          int32_t unusedMaximHr = 0, calcO2 = 0;
+          int8_t unusedMaximHrValid = 0, calcO2Valid = 0;
+          maxim_heart_rate_and_oxygen_saturation(ir, 100, red, &calcO2, &calcO2Valid, &unusedMaximHr, &unusedMaximHrValid);
+          uint32_t estNow = millis();
+          bool o2Ok = calcO2Valid && calcO2 >= 50 && calcO2 <= 100;
+          if (o2Ok) {
+            state.oxygen = lastGoodO2 = calcO2;
+            state.oxygenValid = 1;
+            lastGoodO2At = estNow;
+          } else if (lastGoodO2 && estNow - lastGoodO2At <= 4000) {
+            // Bridge brief 1-3s Maxim -999 glitches while finger contact remains solid.
+            state.oxygen = lastGoodO2;
+            state.oxygenValid = 1;
+          } else {
+            state.oxygen = calcO2;
+            state.oxygenValid = 0;
+          }
           added = 0;
         }
       }
@@ -98,4 +135,26 @@ float readSurfaceTemperature(bool ambient) {
   } else ok=false;
   if (!ok) {++temperaturePacketErrors; value=NAN;}
   xSemaphoreGive(sensorBusMutex); return value;
+}
+
+// Average N consecutive CRC-verified MLX90614 readings (~50 ms apart) to remove
+// random IR spikes while keeping the 25 Hz MAX30102 pulse sampler serviced.
+float readAveragedSurfaceTemperature(bool ambient, unsigned sampleCount = 10, uint32_t sampleDelayMs = 50) {
+  float sum = 0.0f;
+  unsigned valid = 0;
+  for (unsigned i = 0; i < sampleCount; ++i) {
+    float reading = readSurfaceTemperature(ambient);
+    if (isfinite(reading)) {
+      sum += reading;
+      ++valid;
+    }
+    if (i + 1 < sampleCount) {
+      uint32_t waitStart = millis();
+      while (millis() - waitStart < sampleDelayMs) {
+        collectPulse();
+        delay(5);
+      }
+    }
+  }
+  return valid ? (sum / valid) : NAN;
 }

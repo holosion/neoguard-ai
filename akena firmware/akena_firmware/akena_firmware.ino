@@ -37,6 +37,12 @@ constexpr bool AUTO_SET_RTC_IF_INVALID = false;
 constexpr bool ENABLE_SD_LOGGING = true;
 constexpr uint32_t FINGER_THRESHOLD = 50000;  // Bench tuning required.
 constexpr uint32_t FINGER_OFF_THRESHOLD = 40000;
+// GY-906 (MLX90614) forehead calibration offset (1-3 cm distance):
+// Maps raw skin 35.2 C -> 36.7 C estimated core temperature.
+// To recalibrate against a clinical thermometer: TEMP_OFFSET = clinical_C - raw_skin_c.
+const float TEMP_OFFSET = 1.5f;
+constexpr unsigned TEMP_AVERAGE_SAMPLES = 10;
+constexpr uint32_t TEMP_SAMPLE_DELAY_MS = 50;
 constexpr char LOG_PATH[] = "/neoguard_v2.csv";
 constexpr char LOG_HEADER[] = "boot_id,row,uptime_ms,rtc_local,rtc_valid,object_c,ambient_c,temperature_valid,hr_bpm,hr_valid,spo2_pct,spo2_valid,contact,ir,red,max_detected,raw_hr,raw_spo2,raw_object_c,measurement_ready,contact_seconds,alarm_flags\n";
 
@@ -81,7 +87,7 @@ unsigned activeAlarmFlags() {
 bool sensorFault = false;
 uint32_t lastQueuedMeasurement = 0;
 bool rtcOK = false, finger = false, goodTemp = false;
-float objectC = NAN, ambientC = NAN;
+float rawSkinC = NAN, objectC = NAN, ambientC = NAN;
 uint32_t lastIR = 0, lastRed = 0;
 int32_t spo2 = 0, heartRate = 0;
 int8_t spo2Valid = 0, hrValid = 0;
@@ -344,8 +350,8 @@ void printSystemStatus() {
                 (unsigned long)assignedSession, rtcOK, sdOK, pulseOK, goodTemp, result.ready);
   Serial.printf("STATUS sync=%s signal_seconds=%u alarms=%u RAM_pending=%u dropped=%u\n",
                 syncState, measurement.elapsed(millis()), activeAlarmFlags(), ramSize, droppedReadings);
-  Serial.printf("STATUS raw_hr=%ld hr_valid=%d raw_spo2=%ld spo2_valid=%d surface=%.2f ambient=%.2f finger=%d IR=%lu red=%lu\n",
-    (long)heartRate, hrValid, (long)spo2, spo2Valid, objectC, ambientC, finger, (unsigned long)lastIR, (unsigned long)lastRed);
+  Serial.printf("STATUS raw_hr=%ld hr_valid=%d raw_spo2=%ld spo2_valid=%d raw_skin_c=%.2f est_core_c=%.2f ambient_c=%.2f temp_offset=%.2f finger=%d IR=%lu red=%lu\n",
+    (long)heartRate, hrValid, (long)spo2, spo2Valid, rawSkinC, objectC, ambientC, TEMP_OFFSET, finger, (unsigned long)lastIR, (unsigned long)lastRed);
   Serial.printf("STATUS uptime_ms=%lu saved_rows=%lu samples=%lu sampler_resets=%lu sample_age_ms=%lu heap=%lu network_build=%d\n",
     (unsigned long)millis(), (unsigned long)savedRows, (unsigned long)pulseSampleTotal, (unsigned long)pulseResetCount,
     (unsigned long)(millis()-lastSample), (unsigned long)ESP.getFreeHeap(), NEOGUARD_ENABLE_NETWORK);
@@ -421,9 +427,9 @@ void drawDisplay() {
   if (millis()-updated<60) return;
   updated=millis();
   Measurement result=measurement.get(millis());
-  LiveVitals live=selectLiveVitals(millis(),lastSample,finger,hrValid,heartRate,spo2Valid,spo2,goodTemp,objectC,result);
+  LiveVitals rawLive=selectLiveVitals(millis(),lastSample,finger,hrValid,heartRate,spo2Valid,spo2,goodTemp,objectC,result);
   HeartAverage average=heartAverage.get(millis());
-  live=displayHeartAverage(live,average);
+  LiveVitals live=displayHeartAverage(rawLive,average);
   MonitorIndicator indicator=selectMonitorIndicator(live,average.ready,sensorFault,activeAlarmFlags(),alarmLimits);
   const unsigned alarms=activeAlarmFlags();
   char text[48];
@@ -437,6 +443,7 @@ void drawDisplay() {
     case 1:
       screen.fillRect(64,84,112,25,UI_PANEL);
       if (live.heartAvailable) snprintf(text,sizeof(text),"%d",(int)lroundf(live.heart));
+      else if (rawLive.heartAvailable) snprintf(text,sizeof(text),"%d",(int)lroundf(rawLive.heart));
       else snprintf(text,sizeof(text),"--");
       tftText(64,84,text,3,UI_WHITE); break;
     case 2:
@@ -547,7 +554,7 @@ void setup() {
   displayStartupStep("6. TEMP / CLOCK CHECKED");
   pulseOK = pulse.begin(Wire, I2C_SPEED_STANDARD);
   if (pulseOK) {
-    pulse.setup(0x1F, 4, 2, 100, 411, 4096);  // Tested amplitude; effective FIFO rate 25 Hz.
+    pulse.setup(0x1F, 4, 2, 100, 411, 4096);  // Tested amplitude & 4096 ADC range matching FINGER_THRESHOLD=50000; 25 Hz effective FIFO.
     pulse.clearFIFO();
   }
   Wire.setClock(100000);
@@ -586,11 +593,16 @@ void loop() {
   collectPulse();
   if (millis() - lastReport < 1000) {drawDisplay(); delay(2); return;}
   lastReport = millis();
-  objectC = readSurfaceTemperature(false);
+  rawSkinC = readAveragedSurfaceTemperature(false, TEMP_AVERAGE_SAMPLES, TEMP_SAMPLE_DELAY_MS);
+  objectC = isfinite(rawSkinC) ? (rawSkinC + TEMP_OFFSET) : NAN;
   collectPulse();
   ambientC = readSurfaceTemperature(true);
   collectPulse();
-  goodTemp = isfinite(objectC) && isfinite(ambientC) && objectC >= -70 && objectC <= 380 && ambientC >= -40 && ambientC <= 125;
+  goodTemp = isfinite(rawSkinC) && isfinite(objectC) && isfinite(ambientC) && rawSkinC >= -70 && rawSkinC <= 380 && ambientC >= -40 && ambientC <= 125;
+  if (goodTemp && Serial && Serial.availableForWrite() >= 80) {
+    Serial.printf("TEMP raw_skin_c=%.2f est_core_c=%.2f ambient_c=%.2f offset=+%.2f\n",
+      rawSkinC, objectC, ambientC, TEMP_OFFSET);
+  }
   bool contact = finger && millis() - lastSample <= 2000;
   measurement.observe(millis(), contact, hrValid && spo2Valid && goodTemp,
                       heartRate, spo2, objectC);
